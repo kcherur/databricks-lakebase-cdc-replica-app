@@ -139,11 +139,83 @@
     }
     .delete-btn:hover { background: var(--danger); color: #fff; }
     .delete-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .search-result-item {
+      padding: 16px;
+      margin-bottom: 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fafbfe;
+    }
+    .search-result-item:last-child { margin-bottom: 0; }
+    .result-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 8px;
+    }
+    .result-ticker {
+      font-weight: 700;
+      color: var(--accent);
+      font-size: 13px;
+      text-transform: uppercase;
+    }
+    .result-similarity {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .result-title {
+      font-weight: 600;
+      font-size: 14px;
+      margin-bottom: 6px;
+      line-height: 1.4;
+    }
+    .result-description {
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.5;
+      margin-bottom: 8px;
+    }
+    .result-meta {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .result-meta a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .result-meta a:hover { text-decoration: underline; }
+    .sentiment-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .sentiment-positive { background: #d1fae5; color: #065f46; }
+    .sentiment-negative { background: #fee2e2; color: #991b1b; }
+    .sentiment-neutral { background: #e5e7eb; color: #374151; }
+    
+    h2 {
+      margin: 0 0 8px 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    
+    h3 {
+      margin: 20px 0 12px 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
-  <h1>Stock Watchlist</h1>
-  <p class="hint">Enter a single ticker symbol. This sends exactly ONE call to the Massive API to fetch the latest price, then adds it to your watchlist.</p>
+  <h1>Stock Watchlist & News Search</h1>
+  <p class="hint">Track your favorite stocks and search through related news articles using AI-powered semantic search.</p>
 
   <div class="card">
     <form id="stock-form">
@@ -168,6 +240,21 @@
       </thead>
       <tbody id="watchlist-body"></tbody>
     </table>
+  </div>
+
+  <div class="card">
+    <h2>News Search</h2>
+    <p class="hint" style="margin-top: 4px; margin-bottom: 16px;">Ask a question about stocks or news in natural language. We'll search through relevant articles using AI embeddings.</p>
+    <form id="search-form">
+      <label for="search-prompt">Your question</label>
+      <input type="text" id="search-prompt" name="prompt" placeholder="What's the latest news about Apple?" required>
+      <button type="submit">Search</button>
+    </form>
+    <div id="search-result"></div>
+    <div id="search-results-container" style="display: none;">
+      <h3>Search Results</h3>
+      <div id="search-results"></div>
+    </div>
   </div>
 
   <script>
@@ -264,6 +351,75 @@
     });
 
     loadWatchlist();
+
+    // News search functionality
+    const searchForm = document.getElementById("search-form");
+    const searchResultEl = document.getElementById("search-result");
+    const searchResultsContainer = document.getElementById("search-results-container");
+    const searchResultsEl = document.getElementById("search-results");
+
+    searchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const prompt = document.getElementById("search-prompt").value;
+      searchResultEl.textContent = "Searching...";
+      searchResultsContainer.style.display = "none";
+
+      try {
+        const resp = await fetch("/news/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt, limit: 5 }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          searchResultEl.textContent = "Error: " + (data.error || resp.statusText);
+          return;
+        }
+
+        searchResultEl.textContent = "";
+        searchResultsEl.innerHTML = "";
+
+        if (!data.results || data.results.length === 0) {
+          searchResultEl.textContent = "No results found. Try a different query or sync more news first.";
+          return;
+        }
+
+        searchResultsContainer.style.display = "block";
+        data.results.forEach((result) => {
+          const resultDiv = document.createElement("div");
+          resultDiv.className = "search-result-item";
+          
+          const similarity = (result.similarity * 100).toFixed(1);
+          const published = result.published_utc 
+            ? new Date(result.published_utc).toLocaleDateString()
+            : "Unknown date";
+          
+          let sentimentBadge = "";
+          if (result.sentiment) {
+            const sentClass = result.sentiment.toLowerCase().includes("positive") ? "positive" :
+                              result.sentiment.toLowerCase().includes("negative") ? "negative" : "neutral";
+            sentimentBadge = `<span class="sentiment-badge sentiment-${sentClass}">${result.sentiment}</span>`;
+          }
+
+          resultDiv.innerHTML = `
+            <div class="result-header">
+              <span class="result-ticker">${result.ticker}</span>
+              <span class="result-similarity">${similarity}% match</span>
+            </div>
+            <div class="result-title">${result.title || "Untitled"}</div>
+            <div class="result-description">${result.description || "No description available."}</div>
+            <div class="result-meta">
+              <span>${published}</span>
+              ${sentimentBadge}
+              ${result.article_url ? `<a href="${result.article_url}" target="_blank" rel="noopener">Read article →</a>` : ""}
+            </div>
+          `;
+          searchResultsEl.appendChild(resultDiv);
+        });
+      } catch (err) {
+        searchResultEl.textContent = "Request failed: " + err;
+      }
+    });
   </script>
 </body>
 </html>

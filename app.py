@@ -16,6 +16,7 @@ import re
 import requests
 from databricks.sdk import WorkspaceClient
 from flask import Flask, jsonify, render_template, request
+from sentence_transformers import SentenceTransformer
 
 import lakebase
 from massive_client import MassiveClient
@@ -26,9 +27,14 @@ logger = logging.getLogger("massive-app")
 app = Flask(__name__)
 _w = WorkspaceClient()
 
+# Lazily load the embedding model only when needed for search
+_embedding_model = None
+
 TABLE_NAME = os.environ.get("MASSIVE_TABLE_NAME", "massive_records")
 WATCHLIST_TABLE_NAME = os.environ.get("WATCHLIST_TABLE_NAME", "watchlist")
 NEWS_TABLE_NAME = os.environ.get("NEWS_TABLE_NAME", "ticker_news_documents")
+EMBEDDINGS_TABLE_NAME = os.environ.get("EMBEDDINGS_TABLE_NAME", "ticker_news_embeddings")
+EMBEDDING_MODEL_NAME = os.environ.get("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
 # Tickers to fetch news for by default (comma-separated), e.g. "AAPL,MSFT,GOOGL"
 DEFAULT_NEWS_TICKERS = [
@@ -101,6 +107,16 @@ def ensure_news_table():
         f"CREATE INDEX IF NOT EXISTS idx_{NEWS_TABLE_NAME}_ticker "
         f"ON {NEWS_TABLE_NAME} (ticker)"
     )
+
+
+def _get_embedding_model() -> SentenceTransformer:
+    """Lazily load and cache the sentence-transformers model."""
+    global _embedding_model
+    if _embedding_model is None:
+        logger.info(f"Loading embedding model: {EMBEDDING_MODEL_NAME}")
+        _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+        logger.info(f"Model loaded successfully (dim={_embedding_model.get_sentence_embedding_dimension()})")
+    return _embedding_model
 
 
 def _current_user_email() -> str:
@@ -284,6 +300,68 @@ def delete_from_watchlist(symbol: str):
         return jsonify({"error": f"{symbol} is not on your watchlist"}), 404
 
     return jsonify({"symbol": symbol, "email": email, "deleted": True})
+
+
+@app.route("/news/search", methods=["POST"])
+def search_news():
+    """
+    Semantic search over ticker news using vector embeddings.
+    
+    Takes a natural language prompt, computes its embedding, and finds
+    the most similar news articles using pgvector cosine similarity.
+    
+    Body (JSON): {"prompt": "What's happening with Apple?", "limit": 5}
+    Returns: [{"id": ..., "ticker": ..., "title": ..., "description": ..., "similarity": 0.85, ...}]
+    """
+    if not request.is_json:
+        return jsonify({"error": "Request must be JSON with a 'prompt' field"}), 400
+    
+    prompt = request.json.get("prompt", "").strip()
+    if not prompt:
+        return jsonify({"error": "Please provide a non-empty 'prompt' field"}), 400
+    
+    limit = int(request.json.get("limit", 5))
+    limit = max(1, min(limit, 50))  # Clamp between 1 and 50
+    
+    # Generate embedding for the user's prompt
+    try:
+        model = _get_embedding_model()
+        prompt_embedding = model.encode(prompt).tolist()
+    except Exception as e:
+        logger.exception("Failed to generate embedding for prompt")
+        return jsonify({"error": f"Embedding generation failed: {str(e)}"}), 500
+    
+    # Query the embeddings table using pgvector cosine similarity
+    # The <=> operator computes cosine distance (1 - cosine_similarity)
+    # We return (1 - distance) to get the similarity score
+    try:
+        rows = lakebase.run_query(
+            f"""
+            SELECT 
+                e.id,
+                e.ticker,
+                e.title,
+                e.published_utc,
+                n.description,
+                n.article_url,
+                n.sentiment,
+                1 - (e.embedding <=> %s::vector) AS similarity
+            FROM {EMBEDDINGS_TABLE_NAME} e
+            LEFT JOIN {NEWS_TABLE_NAME} n ON e.id = n.id
+            ORDER BY e.embedding <=> %s::vector
+            LIMIT %s
+            """,
+            (prompt_embedding, prompt_embedding, limit),
+        )
+    except Exception as e:
+        logger.exception("Failed to query embeddings table")
+        return jsonify({"error": f"Vector search failed: {str(e)}"}), 500
+    
+    return jsonify({
+        "prompt": prompt,
+        "results": rows,
+        "count": len(rows)
+    })
 
 
 def _extract_latest_price(data: dict) -> float | None:
